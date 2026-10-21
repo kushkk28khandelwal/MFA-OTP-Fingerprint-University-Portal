@@ -254,63 +254,37 @@
       <!-- ===== BIOMETRIC SCREEN ===== -->
       <div id="biometricScreen" class="auth-card">
         <div class="auth-header">
-          <div class="university-logo otp-icon">
+          <div class="university-logo bio-icon">
             <i class="fas fa-fingerprint"></i>
           </div>
           <span class="brand-kicker">IILM UNIVERSITY</span>
           <h1>Biometric Verification</h1>
-          <p id="biometricSubtitle">Verify your identity to finish signing in</p>
+          <p>Authenticate using your registered biometric</p>
         </div>
-        <div class="auth-form">
-          <div id="biometricFaceArea" class="hidden" style="text-align: center">
-            <video
-              id="biometricVideo"
-              autoplay
-              playsinline
-              muted
-              style="width: 220px; height: 165px; border-radius: 12px; background: #000; object-fit: cover"
-            ></video>
-            <button
-              type="button"
-              id="biometricCaptureBtn"
-              class="btn-primary btn-full"
-              style="margin-top: 12px"
-              onclick="verifyBiometricFace()"
-            >
-              <i class="fas fa-camera"></i> Capture Face
-            </button>
-          </div>
-          <div id="biometricFingerprintArea" class="hidden" style="text-align: center">
-            <button
-              type="button"
-              id="fingerprintScanBtn"
-              class="btn-primary btn-full"
-              onclick="scanFingerprint()"
-            >
-              <i class="fas fa-fingerprint"></i> Press &amp; hold to scan
-            </button>
-            <div
-              id="fingerprintProgress"
-              class="hidden"
-              style="
-                margin-top: 12px;
-                height: 8px;
-                background: var(--border);
-                border-radius: 6px;
-                overflow: hidden;
-              "
-            >
-              <div
-                id="fingerprintProgressBar"
-                style="height: 100%; width: 0%; background: var(--primary); transition: width 0.06s linear"
-              ></div>
+        <div class="biometric-area">
+          <div class="fingerprint-ring" id="fingerprintRing">
+            <div class="fingerprint-inner">
+              <i class="fas fa-fingerprint" id="fpIcon"></i>
             </div>
           </div>
-          <p class="form-hint" style="text-align: center; margin-top: 12px">
-            This account requires both an email code and biometric verification.
-          </p>
+          <p id="bioStatus" class="bio-status">Tap to authenticate with biometric</p>
         </div>
-        <button class="btn-back" onclick="cancelBiometric()">
+        <div class="auth-form">
+          <button type="button" class="btn-primary btn-full" onclick="startBiometric()">
+            <i class="fas fa-fingerprint"></i> Authenticate with Biometric
+          </button>
+          <button type="button" class="btn-ghost btn-full" onclick="showScreen('otpScreen')">
+            <i class="fas fa-envelope"></i> Use OTP Instead
+          </button>
+          <form id="recoveryCodeForm" class="recovery-form" novalidate>
+            <label for="recoveryCode">Lost your biometric device?</label>
+            <div class="recovery-row">
+              <input id="recoveryCode" autocomplete="one-time-code" placeholder="Recovery code" />
+              <button type="submit" class="btn-ghost btn-small">Use code</button>
+            </div>
+          </form>
+        </div>
+        <button class="btn-back" onclick="showScreen('loginScreen')">
           <i class="fas fa-arrow-left"></i> Back to Login
         </button>
       </div>
@@ -605,6 +579,28 @@
           <div class="security-grid">
             <div class="card security-card">
               <div class="security-card-header">
+                <div class="security-icon bio">
+                  <i class="fas fa-fingerprint"></i>
+                </div>
+                <div>
+                  <h3>Biometric Authentication</h3>
+                  <p>Use fingerprint or Face ID for faster login</p>
+                </div>
+                <div id="bioToggle" class="status-badge disabled">Disabled</div>
+              </div>
+              <div class="security-card-body">
+                <p id="bioDescription">
+                  Register your biometric to enable faster and more secure login after OTP verification.
+                </p>
+                <button id="biometricBtn" class="btn-primary" onclick="manageBiometric()">
+                  <i class="fas fa-fingerprint"></i>
+                  <span id="biometricBtnText">Enable Biometric</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="card security-card">
+              <div class="security-card-header">
                 <div class="security-icon otp">
                   <i class="fas fa-envelope-open-text"></i>
                 </div>
@@ -616,65 +612,6 @@
               </div>
               <div class="security-card-body">
                 <p>Email OTP is always required as the first MFA step. OTPs expire in 5 minutes.</p>
-              </div>
-            </div>
-
-            <div class="card security-card">
-              <div class="security-card-header">
-                <div class="security-icon info" style="background: linear-gradient(135deg, #283593, #5c6bc0)">
-                  <i class="fas fa-fingerprint"></i>
-                </div>
-                <div>
-                  <h3>Biometric Verification</h3>
-                  <p>Fingerprint or face unlock for your account</p>
-                </div>
-                <div class="status-badge disabled" id="biometricStatusBadge">Disabled</div>
-              </div>
-              <div class="security-card-body">
-                <p id="biometricDesc">
-                  Enable biometric verification to require your fingerprint or face in addition to the email
-                  code after you sign in. No passkey is created.
-                </p>
-                <p id="biometricDeviceNote" class="form-hint"></p>
-                <div id="enrollFaceArea" class="hidden" style="margin-top: 12px; text-align: center">
-                  <video
-                    id="enrollVideo"
-                    autoplay
-                    playsinline
-                    muted
-                    style="
-                      width: 220px;
-                      height: 165px;
-                      border-radius: 12px;
-                      background: #000;
-                      object-fit: cover;
-                    "
-                  ></video>
-                  <button
-                    type="button"
-                    id="enrollCaptureBtn"
-                    class="btn-primary btn-small hidden"
-                    style="margin-top: 8px"
-                    onclick="captureEnrolledFace()"
-                  >
-                    <i class="fas fa-camera"></i> Capture
-                  </button>
-                </div>
-                <div id="enableBiometricBtn" style="margin-top: 12px">
-                  <button id="enrollFaceBtn" class="btn-primary btn-small" onclick="enrollFace()">
-                    <i class="fas fa-camera"></i> Enable with Face
-                  </button>
-                  <button id="enrollFingerprintBtn" class="btn-ghost btn-small" onclick="enrollFingerprint()">
-                    <i class="fas fa-fingerprint"></i> Enable with Fingerprint
-                  </button>
-                  <button
-                    id="disableBiometricBtn"
-                    class="btn-ghost btn-small hidden"
-                    onclick="disableBiometric()"
-                  >
-                    <i class="fas fa-times"></i> Disable
-                  </button>
-                </div>
               </div>
             </div>
 
@@ -719,6 +656,25 @@
                 <button id="signOutOthersBtn" class="btn-ghost btn-small" onclick="signOutOtherSessions()">
                   <i class="fas fa-sign-out-alt"></i> Sign out of all other devices
                 </button>
+              </div>
+            </div>
+
+            <div class="card security-card">
+              <div class="security-card-header">
+                <div class="security-icon info" style="background: linear-gradient(135deg, #5d4037, #8d6e63)">
+                  <i class="fas fa-key"></i>
+                </div>
+                <div>
+                  <h3>Recovery Codes</h3>
+                  <p>Use one code if you lose access to your biometric device.</p>
+                </div>
+              </div>
+              <div class="security-card-body">
+                <p id="recoveryCodeStatus" class="form-hint">Loading recovery-code status...</p>
+                <button class="btn-ghost" onclick="generateRecoveryCodes()">
+                  <i class="fas fa-shield-alt"></i> Generate new codes
+                </button>
+                <div id="recoveryCodesResult" class="recovery-codes hidden"></div>
               </div>
             </div>
 
@@ -977,6 +933,6 @@
     </div>
     <!-- END DASHBOARD -->
 
-    <script src="app.js?v=20261128-6"></script>
+    <script src="app.js?v=20260912-2"></script>
   </body>
 </html>

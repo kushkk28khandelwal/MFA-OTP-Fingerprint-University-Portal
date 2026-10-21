@@ -7,7 +7,6 @@ let resendInterval = null;
 let currentUser = null;
 let csrfToken = null;
 let currentCourses = [];
-let pendingBiometricMethod = null;
 
 // ===== UTILS =====
 const $ = (id) => document.getElementById(id);
@@ -87,89 +86,6 @@ function requestError(data) {
   return data.message || 'The request could not be completed.';
 }
 
-// ===== BIOMETRIC (CAMERA FACE + FINGERPRINT) HELPERS =====
-let biometricStream = null;
-
-function stopBiometricCamera() {
-  if (biometricStream) {
-    biometricStream.getTracks().forEach((track) => track.stop());
-    biometricStream = null;
-  }
-}
-
-async function startBiometricCamera(videoId) {
-  const video = $(videoId);
-  if (!video) throw new Error('Camera view not available.');
-  if (!navigator.mediaDevices?.getUserMedia)
-    throw new Error('Camera access is not supported in this browser.');
-  biometricStream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: 'user', width: 320, height: 240 },
-    audio: false,
-  });
-  video.srcObject = biometricStream;
-  try {
-    await video.play();
-  } catch {
-    // Muted inline autoplay can still resolve after metadata loads.
-  }
-  return video;
-}
-
-// ===== FACE SIGNATURE (live camera, lighting-tolerant) =====
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// Capture a normalized 12x12 grayscale signature of the center (face) region.
-// A coarse grid is stable to small head/lighting changes; normalization
-// (zero mean / unit variance) removes lighting bias.
-function captureFaceSignature(video) {
-  const size = 12;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const vw = video.videoWidth || 320;
-  const vh = video.videoHeight || 240;
-  const side = Math.min(vw, vh);
-  ctx.drawImage(video, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, size, size);
-  const { data } = ctx.getImageData(0, 0, size, size);
-  const raw = [];
-  for (let i = 0; i < data.length; i += 4) {
-    raw.push(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-  }
-  const mean = raw.reduce((a, b) => a + b, 0) / raw.length;
-  const variance = raw.reduce((a, b) => a + (b - mean) * (b - mean), 0) / raw.length;
-  const std = Math.sqrt(variance) || 1;
-  return raw.map((value) => (value - mean) / std);
-}
-
-// Average several live frames for a stable enrollment template.
-async function captureStableSignature(video, frames = 3) {
-  const samples = [];
-  for (let i = 0; i < frames; i += 1) {
-    samples.push(captureFaceSignature(video));
-    await sleep(120);
-  }
-  const size = samples[0].length;
-  const avg = new Array(size).fill(0);
-  for (const sample of samples) {
-    for (let i = 0; i < size; i += 1) avg[i] += sample[i] / samples.length;
-  }
-  return avg;
-}
-
-// Liveness: a live camera frame always differs slightly from the next one
-// (sensor noise), while a static photo on another screen does not.
-async function hasLiveMotion(video) {
-  const a = captureFaceSignature(video);
-  await sleep(350);
-  const b = captureFaceSignature(video);
-  let sum = 0;
-  for (let i = 0; i < a.length; i += 1) sum += Math.abs(a[i] - b[i]);
-  return sum / a.length > 0.05;
-}
-
 // ===== CONNECTION STATUS =====
 function setConnectionStatus(online) {
   let bar = $('connectionBar');
@@ -240,10 +156,6 @@ function showScreen(screenId) {
   document.querySelectorAll('.auth-card').forEach((c) => c.classList.remove('active'));
   const screen = $(screenId);
   if (screen) screen.classList.add('active');
-  if (screenId !== 'biometricScreen') {
-    stopBiometricCamera();
-    clearBiometricCooldown();
-  }
   if (screenId === 'loginScreen' || screenId === 'otpScreen') {
     resetOTPState();
     if (screenId === 'otpScreen') requestAnimationFrame(() => clearOTPBoxes());
@@ -517,12 +429,13 @@ $('otpForm').addEventListener('submit', async (e) => {
     });
     hideLoading();
     if (data.success) {
-      clearInterval(countdownInterval);
-      clearInterval(resendInterval);
-      if (data.nextStep === 'biometric') {
-        pendingBiometricMethod = data.biometricMethod || 'face';
-        showBiometricScreen();
+      if (data.nextStep === 'webauthn') {
+        showToast('OTP verified! Complete biometric authentication.', 'success');
+        showScreen('biometricScreen');
+        await initBiometricLogin();
       } else {
+        clearInterval(countdownInterval);
+        clearInterval(resendInterval);
         onLoginSuccess(data);
       }
     } else {
@@ -563,318 +476,193 @@ async function resendOTP() {
   }
 }
 
+// ===== BIOMETRIC LOGIN (fixed — uses server challenge) =====
+async function initBiometricLogin() {
+  const ring = $('fingerprintRing');
+  const status = $('bioStatus');
+  ring.classList.remove('success', 'error', 'scanning');
+
+  if (!window.PublicKeyCredential) {
+    ring.classList.add('error');
+    status.textContent = 'WebAuthn not supported on this device.';
+    return;
+  }
+
+  try {
+    const optData = await apiFetch('/auth/webauthn/login/options', {
+      method: 'POST',
+    });
+    if (!optData.success) {
+      ring.classList.add('error');
+      status.textContent = optData.message || 'Could not start biometric.';
+      return;
+    }
+
+    ring.classList.add('scanning');
+    status.textContent = 'Waiting for biometric...';
+
+    const options = optData.options;
+    options.challenge = base64urlToBuffer(options.challenge);
+    options.allowCredentials = (options.allowCredentials || []).map((c) => ({
+      ...c,
+      id: base64urlToBuffer(c.id),
+    }));
+
+    const credential = await navigator.credentials.get({ publicKey: options });
+    ring.classList.remove('scanning');
+    ring.classList.add('success');
+    status.textContent = 'Biometric verified!';
+
+    showLoading();
+    const data = await apiFetch('/auth/webauthn/login/verify', {
+      method: 'POST',
+      body: JSON.stringify({ response: serializeCredential(credential) }),
+    });
+    hideLoading();
+
+    if (data.success) onLoginSuccess(data);
+    else {
+      ring.classList.remove('success');
+      ring.classList.add('error');
+      status.textContent = 'Biometric verification failed.';
+      showToast(data.message, 'error');
+    }
+  } catch (err) {
+    ring.classList.remove('scanning');
+    ring.classList.add('error');
+    status.textContent = err.name === 'NotAllowedError' ? 'Biometric cancelled.' : 'Biometric failed.';
+    showToast('Biometric failed. Use OTP instead.', 'warning');
+  }
+}
+
+async function startBiometric() {
+  await initBiometricLogin();
+}
+
+// ===== BIOMETRIC REGISTRATION (fixed — uses server challenge) =====
+async function manageBiometric() {
+  if (currentUser?.biometricEnabled) {
+    if (!confirm('Disable biometric authentication?')) return;
+    showLoading();
+    const data = await apiFetch('/auth/biometric/disable', { method: 'POST' });
+    hideLoading();
+    if (data.success) {
+      currentUser.biometricEnabled = false;
+      updateBiometricUI(false);
+      showToast('Biometric disabled.', 'info');
+    }
+    return;
+  }
+
+  if (!window.PublicKeyCredential) {
+    showToast('WebAuthn not supported on this device.', 'error');
+    return;
+  }
+
+  showLoading();
+  try {
+    const optData = await apiFetch('/auth/webauthn/register/options', {
+      method: 'POST',
+    });
+    if (!optData.success) {
+      hideLoading();
+      showToast(optData.message, 'error');
+      return;
+    }
+
+    const options = optData.options;
+    options.challenge = base64urlToBuffer(options.challenge);
+    options.user.id = base64urlToBuffer(options.user.id);
+    if (options.excludeCredentials) {
+      options.excludeCredentials = options.excludeCredentials.map((c) => ({
+        ...c,
+        id: base64urlToBuffer(c.id),
+      }));
+    }
+
+    const credential = await navigator.credentials.create({
+      publicKey: options,
+    });
+    const data = await apiFetch('/auth/webauthn/register/verify', {
+      method: 'POST',
+      body: JSON.stringify({ response: serializeCredential(credential) }),
+    });
+    hideLoading();
+
+    if (data.success) {
+      currentUser.biometricEnabled = true;
+      updateBiometricUI(true);
+      showToast('Biometric registered successfully!', 'success');
+    } else showToast(data.message, 'error');
+  } catch (err) {
+    hideLoading();
+    showToast(
+      err.name === 'NotAllowedError' ? 'Biometric cancelled.' : 'Biometric registration failed.',
+      'warning',
+    );
+  }
+}
+
+// ===== WEBAUTHN HELPERS =====
+function base64urlToBuffer(base64url) {
+  const base64 = base64url.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(base64);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
+}
+
+function bufferToBase64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let str = '';
+  bytes.forEach((b) => (str += String.fromCharCode(b)));
+  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+}
+
+function serializeCredential(credential) {
+  const resp = credential.response;
+  const obj = {
+    id: credential.id,
+    rawId: bufferToBase64url(credential.rawId),
+    type: credential.type,
+    response: {},
+  };
+  if (resp.clientDataJSON) obj.response.clientDataJSON = bufferToBase64url(resp.clientDataJSON);
+  if (resp.attestationObject) obj.response.attestationObject = bufferToBase64url(resp.attestationObject);
+  if (resp.authenticatorData) obj.response.authenticatorData = bufferToBase64url(resp.authenticatorData);
+  if (resp.signature) obj.response.signature = bufferToBase64url(resp.signature);
+  if (resp.userHandle) obj.response.userHandle = bufferToBase64url(resp.userHandle);
+  if (resp.transports) obj.response.transports = resp.transports;
+  return obj;
+}
+
+function updateBiometricUI(enabled) {
+  const toggle = $('bioToggle');
+  const btn = $('biometricBtn');
+  const desc = $('bioDescription');
+  if (enabled) {
+    toggle.textContent = 'Enabled';
+    toggle.className = 'status-badge enabled';
+    btn.innerHTML = '<i class="fas fa-times-circle"></i> Disable Biometric';
+    desc.textContent = 'Biometric is active. You will be prompted after OTP on next login.';
+  } else {
+    toggle.textContent = 'Disabled';
+    toggle.className = 'status-badge disabled';
+    btn.innerHTML = '<i class="fas fa-fingerprint"></i> Enable Biometric';
+    desc.textContent =
+      'Register your biometric to enable faster and more secure login after OTP verification.';
+  }
+}
+
+// ===== ON LOGIN SUCCESS =====
 function onLoginSuccess(data) {
   currentUser = data.user;
   showAuthWrapper(false);
   loadDashboard();
   loadNotifications();
   loadSessions();
+  loadRecoveryCodeStatus();
   showToast(`Welcome back, ${data.user.fullName}!`, 'success');
   if (data.suspicious)
     showToast('New device detected. If this was not you, change your password.', 'warning', 8000);
-}
-
-// ===== BIOMETRIC LOGIN STEP =====
-function showBiometricScreen() {
-  showScreen('biometricScreen');
-  const method = pendingBiometricMethod === 'fingerprint' ? 'fingerprint' : 'face';
-  const subtitle = $('biometricSubtitle');
-  const faceArea = $('biometricFaceArea');
-  const fpArea = $('biometricFingerprintArea');
-  if (subtitle)
-    subtitle.textContent =
-      method === 'fingerprint'
-        ? 'Press and hold the sensor to scan your fingerprint'
-        : 'Look at the camera to verify your face';
-  if (faceArea) faceArea.classList.toggle('hidden', method !== 'face');
-  if (fpArea) fpArea.classList.toggle('hidden', method !== 'fingerprint');
-  if (method === 'face') {
-    startBiometricCamera('biometricVideo').catch((error) => {
-      showToast(
-        error?.name === 'NotAllowedError'
-          ? 'Camera permission denied. Allow camera access to verify your face.'
-          : 'Could not access the camera for face verification.',
-        'error',
-        6000,
-      );
-    });
-  }
-}
-
-function cancelBiometric() {
-  pendingBiometricMethod = null;
-  stopBiometricCamera();
-  showScreen('loginScreen');
-}
-
-function completeBiometric(data) {
-  if (data.success) {
-    stopBiometricCamera();
-    pendingBiometricMethod = null;
-    onLoginSuccess(data);
-  } else if (data.retryAfter) {
-    startBiometricCooldown(data.retryAfter);
-  } else {
-    stopBiometricCamera();
-    showToast(requestError(data), 'error');
-  }
-}
-
-let biometricCooldownTimer = null;
-
-function clearBiometricCooldown() {
-  if (biometricCooldownTimer) {
-    clearInterval(biometricCooldownTimer);
-    biometricCooldownTimer = null;
-  }
-}
-
-// After a failed face scan, lock the step for the cooldown, then restart the
-// whole authentication flow from the login screen.
-function startBiometricCooldown(seconds) {
-  clearBiometricCooldown();
-  stopBiometricCamera();
-  const captureBtn = $('biometricCaptureBtn');
-  const fpBtn = $('fingerprintScanBtn');
-  const subtitle = $('biometricSubtitle');
-  if (captureBtn) captureBtn.disabled = true;
-  if (fpBtn) fpBtn.disabled = true;
-  let remaining = seconds;
-  const tick = () => {
-    if (subtitle)
-      subtitle.textContent = `Face verification failed. Restarting authentication in ${remaining}s...`;
-    if (remaining <= 0) {
-      clearBiometricCooldown();
-      pendingBiometricMethod = null;
-      showScreen('loginScreen');
-      showToast('Please sign in again to retry biometric verification.', 'info', 6000);
-      return;
-    }
-    remaining -= 1;
-  };
-  tick();
-  biometricCooldownTimer = setInterval(tick, 1000);
-}
-
-async function verifyBiometricFace() {
-  const video = $('biometricVideo');
-  const btn = $('biometricCaptureBtn');
-  if (!video || !video.videoWidth) return showToast('Camera is still starting. Try again.', 'error');
-  btn.disabled = true;
-  btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Verifying...';
-  showLoading();
-  try {
-    const live = await hasLiveMotion(video);
-    if (!live) {
-      hideLoading();
-      return showToast(
-        'Use a live view of your face (a photo on another screen will not work).',
-        'error',
-        6000,
-      );
-    }
-    const signature = captureFaceSignature(video);
-    const data = await apiFetch('/auth/biometric/verify', {
-      method: 'POST',
-      body: JSON.stringify({ method: 'face', signature }),
-    });
-    hideLoading();
-    completeBiometric(data);
-  } catch {
-    hideLoading();
-    showToast('Face verification failed. Please try again.', 'error');
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = '<i class="fas fa-camera"></i> Capture Face';
-  }
-}
-
-function scanFingerprint() {
-  const btn = $('fingerprintScanBtn');
-  const wrap = $('fingerprintProgress');
-  const bar = $('fingerprintProgressBar');
-  if (!btn || btn.disabled) return;
-  btn.disabled = true;
-  if (wrap) wrap.classList.remove('hidden');
-  if (bar) bar.style.width = '0%';
-  let progress = 0;
-  const timer = setInterval(() => {
-    progress += 4;
-    if (bar) bar.style.width = `${Math.min(progress, 100)}%`;
-    if (progress >= 100) {
-      clearInterval(timer);
-      verifyBiometricFingerprint();
-    }
-  }, 60);
-}
-
-async function verifyBiometricFingerprint() {
-  showLoading();
-  try {
-    const data = await apiFetch('/auth/biometric/verify', {
-      method: 'POST',
-      body: JSON.stringify({ method: 'fingerprint' }),
-    });
-    hideLoading();
-    completeBiometric(data);
-  } catch {
-    hideLoading();
-    showToast('Fingerprint verification failed. Please try again.', 'error');
-  } finally {
-    const btn = $('fingerprintScanBtn');
-    const wrap = $('fingerprintProgress');
-    if (btn) btn.disabled = false;
-    if (wrap) wrap.classList.add('hidden');
-  }
-}
-
-// ===== BIOMETRIC SECURITY SETTINGS =====
-function biometricCameraSupported() {
-  return Boolean(navigator.mediaDevices?.getUserMedia);
-}
-
-// Detect which biometric methods this device can actually use. The platform
-// authenticator query is a capability check only — no passkey is created.
-async function biometricCapabilities() {
-  let fingerprint = false;
-  try {
-    if (
-      window.PublicKeyCredential &&
-      window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable
-    ) {
-      fingerprint = await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-    }
-  } catch {
-    fingerprint = false;
-  }
-  return { face: biometricCameraSupported(), fingerprint: Boolean(fingerprint) };
-}
-
-async function loadBiometricStatus() {
-  const badge = $('biometricStatusBadge');
-  const enableBtn = $('enableBiometricBtn');
-  const disableBtn = $('disableBiometricBtn');
-  const note = $('biometricDeviceNote');
-  const faceBtn = $('enrollFaceBtn');
-  const fpBtn = $('enrollFingerprintBtn');
-  if (!badge || !enableBtn || !disableBtn) return;
-
-  const caps = await biometricCapabilities();
-  if (faceBtn) faceBtn.classList.toggle('hidden', !caps.face);
-  if (fpBtn) fpBtn.classList.toggle('hidden', !caps.fingerprint);
-
-  if (note) {
-    if (!caps.face && !caps.fingerprint) {
-      note.textContent =
-        'This device has no usable biometric sensor. Use a device with a camera (face) or a fingerprint sensor.';
-    } else {
-      const options = [caps.face ? 'face (camera)' : '', caps.fingerprint ? 'fingerprint' : '']
-        .filter(Boolean)
-        .join(' or ');
-      note.textContent = `Enroll your ${options}, then use it to sign in after the email code.`;
-    }
-  }
-
-  try {
-    const data = await apiFetch('/auth/biometric/status');
-    if (!data.success) return;
-    const enabled = data.biometricEnabled;
-    badge.textContent = enabled ? 'Enabled' : 'Disabled';
-    badge.className = `status-badge ${enabled ? 'enabled' : 'disabled'}`;
-    enableBtn.classList.toggle('hidden', enabled);
-    disableBtn.classList.toggle('hidden', !enabled);
-    if (enabled && note) {
-      const methodLabel = data.method === 'fingerprint' ? 'fingerprint' : 'face';
-      note.textContent = `Biometric is enabled using ${methodLabel}. You will verify it after the email code at login.`;
-    }
-  } catch {}
-}
-
-async function enrollFace() {
-  const caps = await biometricCapabilities();
-  if (!caps.face) return showToast('This device has no camera for face verification.', 'error');
-  showLoading();
-  try {
-    const video = await startBiometricCamera('enrollVideo');
-    $('enrollFaceArea').classList.remove('hidden');
-    $('enrollCaptureBtn').classList.remove('hidden');
-    hideLoading();
-    showToast('Position your face in the frame, then capture.', 'info', 5000);
-    video.dataset.enrolling = 'true';
-  } catch (error) {
-    hideLoading();
-    showToast(
-      error?.name === 'NotAllowedError' ? 'Camera permission was denied.' : 'Could not access the camera.',
-      'error',
-    );
-  }
-}
-
-async function captureEnrolledFace() {
-  const video = $('enrollVideo');
-  const btn = $('enrollCaptureBtn');
-  if (!video || !video.videoWidth) return showToast('Camera is still starting. Try again.', 'error');
-  btn.disabled = true;
-  btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
-  showLoading();
-  try {
-    const signature = await captureStableSignature(video);
-    const data = await apiFetch('/auth/biometric/enroll', {
-      method: 'POST',
-      body: JSON.stringify({ method: 'face', signature }),
-    });
-    hideLoading();
-    stopBiometricCamera();
-    $('enrollFaceArea').classList.add('hidden');
-    if (data.success) {
-      showToast(data.message || 'Face biometric enabled.', 'success');
-      loadBiometricStatus();
-    } else {
-      showToast(requestError(data), 'error');
-    }
-  } catch {
-    hideLoading();
-    showToast('Could not enroll your face.', 'error');
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = '<i class="fas fa-camera"></i> Capture';
-  }
-}
-
-async function enrollFingerprint() {
-  const caps = await biometricCapabilities();
-  if (!caps.fingerprint) return showToast('This device has no fingerprint/biometric sensor.', 'error');
-  showLoading();
-  try {
-    const data = await apiFetch('/auth/biometric/enroll', {
-      method: 'POST',
-      body: JSON.stringify({ method: 'fingerprint' }),
-    });
-    hideLoading();
-    if (data.success) {
-      showToast(data.message || 'Fingerprint biometric enabled.', 'success');
-      loadBiometricStatus();
-    } else {
-      showToast(requestError(data), 'error');
-    }
-  } catch {
-    hideLoading();
-    showToast('Could not enable fingerprint biometric.', 'error');
-  }
-}
-
-async function disableBiometric() {
-  if (!confirm('Disable biometric verification for your account?')) return;
-  showLoading();
-  try {
-    const data = await apiFetch('/auth/biometric/disable', { method: 'POST' });
-    hideLoading();
-    showToast(requestError(data), data.success ? 'success' : 'error');
-    if (data.success) loadBiometricStatus();
-  } catch {
-    hideLoading();
-    showToast('Could not disable biometric verification.', 'error');
-  }
 }
 
 function showAuthWrapper(show) {
@@ -943,6 +731,7 @@ async function loadDashboard() {
     : 'First login';
   $('verifiedStatus').textContent = currentUser.isVerified ? 'Verified' : 'Not Verified';
   $('verifiedStatus').className = currentUser.isVerified ? 'text-green' : 'text-danger';
+  updateBiometricUI(currentUser.biometricEnabled);
 
   // Profile image
   if (currentUser.profileImage) {
@@ -1175,6 +964,60 @@ async function signOutOtherSessions() {
     btn.disabled = false;
   }
 }
+
+async function loadRecoveryCodeStatus() {
+  if (isAdministrator() || isFaculty()) return;
+  const status = $('recoveryCodeStatus');
+  if (!status) return;
+  try {
+    const data = await apiFetch('/auth/recovery-codes/status');
+    if (!data.success) throw new Error();
+    status.textContent = data.remaining
+      ? `${data.remaining} unused recovery code${data.remaining === 1 ? '' : 's'} available.`
+      : 'No recovery codes generated. Create codes before you need them.';
+  } catch {
+    status.textContent = 'Recovery-code status is unavailable.';
+  }
+}
+
+async function generateRecoveryCodes() {
+  if (!confirm('Generate new recovery codes? Any existing unused codes will stop working.')) return;
+  showLoading();
+  try {
+    const data = await apiFetch('/auth/recovery-codes/generate', {
+      method: 'POST',
+    });
+    hideLoading();
+    if (!data.success) return showToast(requestError(data), 'error');
+    const result = $('recoveryCodesResult');
+    result.innerHTML = `<strong>Save these codes now — they will not be shown again.</strong><div class="recovery-code-grid">${data.codes.map((code) => `<code>${escapeHtml(code)}</code>`).join('')}</div>`;
+    result.classList.remove('hidden');
+    loadRecoveryCodeStatus();
+    showToast('New recovery codes generated.', 'success');
+  } catch {
+    hideLoading();
+    showToast('Could not generate recovery codes.', 'error');
+  }
+}
+
+$('recoveryCodeForm')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const code = $('recoveryCode').value.trim();
+  if (!code) return showToast('Enter one of your recovery codes.', 'error');
+  showLoading();
+  try {
+    const data = await apiFetch('/auth/recovery-codes/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    hideLoading();
+    if (data.success) onLoginSuccess(data);
+    else showToast(requestError(data), 'error');
+  } catch {
+    hideLoading();
+    showToast('Could not verify that recovery code.', 'error');
+  }
+});
 
 async function loadAcademicHub() {
   if (isAdministrator() || isFaculty()) return;
@@ -1674,10 +1517,7 @@ function showTab(tabId, navEl) {
     tabFaculty: 'Faculty Workspace',
   };
   $('topbarTitle').textContent = titles[tabId] || '';
-  if (tabId === 'tabSecurity') {
-    loadSessions();
-    loadBiometricStatus();
-  }
+  if (tabId === 'tabSecurity') loadSessions();
   if (tabId === 'tabAcademic') loadAcademicHub();
   if (tabId === 'tabAnnouncements') loadAnnouncements();
   if (tabId === 'tabAdmin') {
@@ -1709,8 +1549,6 @@ async function logout() {
   } catch {}
   currentUser = null;
   csrfToken = null;
-  pendingBiometricMethod = null;
-  stopBiometricCamera();
   resetOTPState();
   resetPortalView();
   showAuthWrapper(true);
